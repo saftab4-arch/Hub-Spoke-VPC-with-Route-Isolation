@@ -1,0 +1,518 @@
+# Project 3 — Hub & Spoke VPC with Transit Gateway Route Isolation
+
+> **AWS Networking Series** | Built hands-on in AWS Console | Region: us-east-1
+
+---
+
+## Table of Contents
+
+1. [Project Overview](#project-overview)
+2. [Architecture Diagram](#architecture-diagram)
+3. [Components Built](#components-built)
+4. [CIDR & Resource Table](#cidr--resource-table)
+5. [How Route Isolation Works](#how-route-isolation-works)
+6. [Critical Concept — Ping vs Internet Traffic](#critical-concept--ping-vs-internet-traffic)
+7. [Step-by-Step Build Order](#step-by-step-build-order)
+8. [Tests & Results](#tests--results)
+9. [Mistakes Made & How They Were Fixed](#mistakes-made--how-they-were-fixed)
+10. [Key Learnings](#key-learnings)
+11. [Cleanup — Delete in This Order](#cleanup--delete-in-this-order)
+
+---
+
+## Project Overview
+
+This project builds an **enterprise-grade Hub & Spoke VPC architecture** using AWS Transit Gateway with strict **network-level route isolation** between spoke VPCs.
+
+The key goal is not just connecting VPCs — it's controlling **exactly who can talk to who** at the routing layer, not the security group layer. This is the pattern used by financial firms, healthcare organizations, and large enterprise AWS deployments.
+
+### What Was Proven
+
+| Test | Result |
+|---|---|
+| Bastion → SpokeA | ✅ Allowed |
+| Bastion → SpokeB | ✅ Allowed |
+| SpokeA → Hub | ✅ Allowed |
+| SpokeB → Hub | ✅ Allowed |
+| SpokeA → Internet via NAT | ✅ Allowed |
+| SpokeB → Internet via NAT | ✅ Allowed |
+| SpokeA → SpokeB | ❌ Blocked at TGW level |
+| SpokeB → SpokeA | ❌ Blocked at TGW level |
+
+---
+
+## Architecture Diagram
+
+```
+                        YOUR LAPTOP
+                            |
+                        SSH (port 22)
+                            |
+                    ┌───────────────────────────────────┐
+                    │           Hub-VPC (10.0.0.0/16)   │
+                    │                                   │
+                    │  ┌─────────────────────────────┐  │
+                    │  │   Hub-Public-1a (10.0.1.0/24)│  │
+                    │  │   [Hub-Bastion EC2 10.0.1.4] │  │
+                    │  │   [NAT Gateway]              │  │
+                    │  │   [Internet Gateway]         │  │
+                    │  └─────────────────────────────┘  │
+                    │                                   │
+                    │  ┌─────────────────────────────┐  │
+                    │  │  Hub-Private-1a (10.0.2.0/24)│  │
+                    │  │  [TGW ENI attachment]        │  │
+                    │  └─────────────────────────────┘  │
+                    └───────────────┬───────────────────┘
+                                    │
+                          ┌─────────┴──────────┐
+                          │  Transit Gateway   │
+                          │  Hub-Spoke-TGW     │
+                          │                    │
+                          │  TGW-RT-Hub:       │
+                          │  10.1.0.0/16→SpokeA│
+                          │  10.2.0.0/16→SpokeB│
+                          │                    │
+                          │  TGW-RT-Spokes:    │
+                          │  10.0.0.0/16→Hub   │
+                          │  0.0.0.0/0→Hub     │
+                          │  (NO spoke routes) │
+                          └──────┬──────┬──────┘
+                                 │      │
+               ┌─────────────────┘      └──────────────────┐
+               │                                           │
+   ┌───────────────────────┐             ┌───────────────────────┐
+   │  SpokeA-VPC           │             │  SpokeB-VPC           │
+   │  (10.1.0.0/16)        │             │  (10.2.0.0/16)        │
+   │  "Production"         │   ❌ NEVER  │  "Development"        │
+   │                       │ ←────────→  │                       │
+   │  SpokeA-Private-1a    │  BLOCKED    │  SpokeB-Private-1a    │
+   │  [SpokeA-EC2]         │             │  [SpokeB-EC2]         │
+   │  10.1.1.14            │             │  10.2.1.235           │
+   └───────────────────────┘             └───────────────────────┘
+
+Internet traffic flow:
+SpokeA/B EC2 → TGW → Hub-Private-1a → NAT GW → IGW → Internet
+
+Internal traffic flow:
+SpokeA/B EC2 → TGW → Hub-Private-1a → local route → Hub EC2
+```
+
+---
+
+## Components Built
+
+| Component | Name | Purpose |
+|---|---|---|
+| VPC | Hub-VPC | Central shared services |
+| VPC | SpokeA-VPC | Production environment |
+| VPC | SpokeB-VPC | Development environment |
+| Subnet | Hub-Public-1a | Bastion + NAT Gateway |
+| Subnet | Hub-Private-1a | TGW attachment |
+| Subnet | SpokeA-Private-1a | SpokeA workload |
+| Subnet | SpokeB-Private-1a | SpokeB workload |
+| Internet Gateway | Hub-IGW | Internet access for Hub public subnet |
+| NAT Gateway | Hub-NAT-GW | Outbound internet for private resources |
+| Transit Gateway | Hub-Spoke-TGW | Central routing hub |
+| TGW Attachment | TGW-Attach-Hub | Connects Hub to TGW |
+| TGW Attachment | TGW-Attach-SpokeA | Connects SpokeA to TGW |
+| TGW Attachment | TGW-Attach-SpokeB | Connects SpokeB to TGW |
+| TGW Route Table | TGW-RT-Hub | Hub routing — knows all spokes |
+| TGW Route Table | TGW-RT-Spokes | Spoke routing — knows Hub only |
+| Route Table | Hub-Private-RT | Hub private subnet routing |
+| EC2 | Hub-Bastion | Jump host with public IP |
+| EC2 | SpokeA-EC2 | Private workload in SpokeA |
+| EC2 | SpokeB-EC2 | Private workload in SpokeB |
+| Security Group | Hub-Bastion-SG | SSH from my IP only |
+| Security Group | SpokeA-SG | ICMP + SSH from 10.0.0.0/16 only |
+| Security Group | SpokeB-SG | ICMP + SSH from 10.0.0.0/16 only |
+
+---
+
+## CIDR & Resource Table
+
+### VPCs
+
+| Name | VPC ID | CIDR | Role |
+|---|---|---|---|
+| Hub-VPC | vpc-07240b14170fb0718 | 10.0.0.0/16 | Shared Services |
+| SpokeA-VPC | vpc-0f761c41bddded2cd | 10.1.0.0/16 | Production |
+| SpokeB-VPC | vpc-02f9e176fa7f639d0 | 10.2.0.0/16 | Development |
+
+### Subnets
+
+| Name | CIDR | Type | VPC |
+|---|---|---|---|
+| Hub-Public-1a | 10.0.1.0/24 | Public | Hub-VPC |
+| Hub-Private-1a | 10.0.2.0/24 | Private | Hub-VPC |
+| SpokeA-Private-1a | 10.1.1.0/24 | Private | SpokeA-VPC |
+| SpokeB-Private-1a | 10.2.1.0/24 | Private | SpokeB-VPC |
+
+### EC2 Instances
+
+| Name | Private IP | Public IP | VPC |
+|---|---|---|---|
+| Hub-Bastion | 10.0.1.4 | 100.52.182.162 | Hub-VPC |
+| SpokeA-EC2 | 10.1.1.14 | None | SpokeA-VPC |
+| SpokeB-EC2 | 10.2.1.235 | None | SpokeB-VPC |
+
+---
+
+## How Route Isolation Works
+
+### Why Default TGW Settings Were Disabled
+
+When creating the Transit Gateway, two settings were explicitly **disabled**:
+
+- **Default route table association** — disabled
+- **Default route table propagation** — disabled
+
+If these were left **enabled**, every VPC attachment would automatically join one shared route table:
+
+```
+Default TGW Route Table (BAD — everyone sees everyone):
+10.0.0.0/16 → Hub
+10.1.0.0/16 → SpokeA
+10.2.0.0/16 → SpokeB
+```
+
+SpokeA would have a route to SpokeB and they could freely communicate through the TGW. No isolation at all.
+
+By disabling defaults, we manually created **2 separate route tables** with different rules:
+
+### TGW-RT-Hub (used by Hub attachment)
+
+| CIDR | Target | Type |
+|---|---|---|
+| 10.1.0.0/16 | TGW-Attach-SpokeA | Propagated |
+| 10.2.0.0/16 | TGW-Attach-SpokeB | Propagated |
+
+Hub can reach BOTH spokes.
+
+### TGW-RT-Spokes (used by SpokeA and SpokeB attachments)
+
+| CIDR | Target | Type |
+|---|---|---|
+| 10.0.0.0/16 | TGW-Attach-Hub | Propagated |
+| 0.0.0.0/0 | TGW-Attach-Hub | Static |
+
+Spokes can only reach Hub. There is no route to SpokeA or SpokeB — so when SpokeA tries to reach SpokeB, TGW looks up `10.2.0.0/16` in TGW-RT-Spokes, finds **no matching route**, and silently drops the packet. SpokeB never even sees it.
+
+This is **pure routing isolation** — not a firewall rule, not a security group, actual routing enforcement at the network layer.
+
+---
+
+## Critical Concept — Ping vs Internet Traffic
+
+This is one of the most important distinctions to understand in this architecture.
+
+### Internal Traffic (ping to private IP)
+
+When you ping a private IP like `10.0.1.4` from SpokeA:
+
+```
+SpokeA EC2 (10.1.1.14)
+  → SpokeA route table: 0.0.0.0/0 → TGW
+  → TGW checks TGW-RT-Spokes: 10.0.0.0/16 → TGW-Attach-Hub
+  → Arrives at Hub-Private-1a via TGW ENI
+  → Hub local route: 10.0.0.0/16 → local
+  → Reaches Hub-Bastion at 10.0.1.4
+```
+
+**NAT Gateway and IGW are never involved.** Traffic stays entirely inside the AWS network. No internet is touched.
+
+### Internet Traffic (curl or ping 8.8.8.8)
+
+When you curl or ping a public IP from SpokeA:
+
+```
+SpokeA EC2 (10.1.1.14)
+  → SpokeA route table: 0.0.0.0/0 → TGW
+  → TGW checks TGW-RT-Spokes: 0.0.0.0/0 → TGW-Attach-Hub
+  → Arrives at Hub-Private-1a via TGW ENI
+  → Hub-Private-RT: 0.0.0.0/0 → NAT Gateway
+  → NAT Gateway translates private IP to Elastic IP
+  → IGW sends packet to internet
+```
+
+**NAT Gateway and IGW are both involved.** The source IP on the internet is the NAT Gateway's Elastic IP — not the SpokeA EC2's private IP.
+
+### Simple Rule
+
+| Destination | Traffic Type | NAT/IGW Used? |
+|---|---|---|
+| 10.x.x.x (any private) | Internal | No — stays in AWS |
+| 8.8.8.8, websites, APIs | Internet | Yes — NAT → IGW |
+
+The route table makes this decision. Both types of traffic initially hit `0.0.0.0/0 → TGW` in the SpokeA route table. The **TGW then decides** based on the destination — specific `/16` routes win over the default route for internal traffic (longest prefix match).
+
+---
+
+## Step-by-Step Build Order
+
+### Phase 1 — VPCs and Subnets
+
+1. Create Hub-VPC (`10.0.0.0/16`)
+2. Create Hub-Public-1a subnet (`10.0.1.0/24`) in Hub-VPC
+3. Create Hub-Private-1a subnet (`10.0.2.0/24`) in Hub-VPC
+4. Create and attach Hub-IGW to Hub-VPC
+5. Update **default/main** Hub route table: add `0.0.0.0/0 → Hub-IGW`
+6. Associate Hub-Public-1a with the default route table (makes it public)
+7. Create NAT Gateway in Hub-Public-1a, allocate Elastic IP
+8. Create Hub-Private-RT route table
+9. Add routes to Hub-Private-RT: `0.0.0.0/0 → NAT GW`, `10.1.0.0/16 → TGW`, `10.2.0.0/16 → TGW`
+10. Associate Hub-Private-1a with Hub-Private-RT
+11. Create SpokeA-VPC (`10.1.0.0/16`)
+12. Create SpokeA-Private-1a subnet (`10.1.1.0/24`)
+13. Create SpokeA route table, add `0.0.0.0/0 → TGW`, associate with SpokeA-Private-1a
+14. Create SpokeB-VPC (`10.2.0.0/16`)
+15. Create SpokeB-Private-1a subnet (`10.2.1.0/24`)
+16. Create SpokeB route table, add `0.0.0.0/0 → TGW`, associate with SpokeB-Private-1a
+
+### Phase 2 — Transit Gateway
+
+17. Create Transit Gateway with default association and propagation **disabled**
+18. Create TGW attachment for Hub-VPC using Hub-Private-1a subnet
+19. Create TGW attachment for SpokeA-VPC using SpokeA-Private-1a subnet
+20. Create TGW attachment for SpokeB-VPC using SpokeB-Private-1a subnet
+21. Wait for all 3 attachments to show Available
+
+### Phase 3 — TGW Route Tables
+
+22. Create TGW-RT-Hub route table
+23. Create TGW-RT-Spokes route table
+24. Associate TGW-Attach-Hub with TGW-RT-Hub
+25. Associate TGW-Attach-SpokeA with TGW-RT-Spokes
+26. Associate TGW-Attach-SpokeB with TGW-RT-Spokes
+27. Add propagation to TGW-RT-Hub from TGW-Attach-SpokeA
+28. Add propagation to TGW-RT-Hub from TGW-Attach-SpokeB
+29. Add propagation to TGW-RT-Spokes from TGW-Attach-Hub only
+30. Add **static route** to TGW-RT-Spokes: `0.0.0.0/0 → TGW-Attach-Hub`
+
+### Phase 4 — EC2 Instances
+
+31. Create key pair `project5.pem`
+32. Launch Hub-Bastion in Hub-Public-1a with public IP enabled
+33. Launch SpokeA-EC2 in SpokeA-Private-1a with no public IP
+34. Launch SpokeB-EC2 in SpokeB-Private-1a with no public IP
+35. Configure security groups with exact CIDR ranges
+
+---
+
+## Tests & Results
+
+### Test Commands
+
+```bash
+# From local machine — SSH into Bastion
+ssh -i project5.pem ec2-user@100.52.182.162
+
+# Copy key to Bastion for onward SSH
+scp -i "project5.pem" project5.pem ec2-user@100.52.182.162:/home/ec2-user/
+
+# From Bastion — ping SpokeA
+ping 10.1.1.14 -c 4
+
+# From Bastion — ping SpokeB
+ping 10.2.1.235 -c 4
+
+# From Bastion — SSH into SpokeA
+ssh -i project5.pem ec2-user@10.1.1.14
+
+# From SpokeA — ping Hub (internal)
+ping 10.0.1.4 -c 4
+
+# From SpokeA — internet via NAT
+curl ifconfig.me
+
+# From SpokeA — try reaching SpokeB (isolation test)
+ping 10.2.1.235 -c 4
+
+# From Bastion — SSH into SpokeB
+ssh -i project5.pem ec2-user@10.2.1.235
+
+# From SpokeB — ping Hub
+ping 10.0.1.4 -c 4
+
+# From SpokeB — internet via NAT
+curl ifconfig.me
+
+# From SpokeB — try reaching SpokeA (isolation test)
+ping 10.1.1.14 -c 4
+```
+
+### Results
+
+| Test | Command | Expected | Actual |
+|---|---|---|---|
+| Bastion → SpokeA | `ping 10.1.1.14` | ✅ Success | ✅ 0% packet loss |
+| Bastion → SpokeB | `ping 10.2.1.235` | ✅ Success | ✅ 0% packet loss |
+| SpokeA → Hub | `ping 10.0.1.4` | ✅ Success | ✅ 0% packet loss |
+| SpokeA → Internet | `curl ifconfig.me` | ✅ NAT IP | ✅ 34.203.95.227 |
+| SpokeA → SpokeB | `ping 10.2.1.235` | ❌ Timeout | ❌ 100% packet loss |
+| SpokeB → Hub | `ping 10.0.1.4` | ✅ Success | ✅ 0% packet loss |
+| SpokeB → Internet | `curl ifconfig.me` | ✅ NAT IP | ✅ 34.203.95.227 |
+| SpokeB → SpokeA | `ping 10.1.1.14` | ❌ Timeout | ❌ 100% packet loss |
+
+Both spokes share the same NAT Gateway public IP (`34.203.95.227`) — proving centralized internet egress through Hub is working correctly.
+
+---
+
+## Mistakes Made & How They Were Fixed
+
+This section documents every issue hit during the build — real troubleshooting, not a perfect run.
+
+---
+
+### Mistake 1 — Wrong VPC selected for TGW-Attach-Hub
+
+**What happened:** When creating TGW-Attach-Hub, the Default VPC was accidentally selected from the dropdown instead of Hub-VPC. The attachment showed the wrong VPC ID.
+
+**How it was caught:** While reviewing the attachments list, the Resource ID on TGW-Attach-Hub didn't match the recorded Hub-VPC ID. A screenshot of all VPCs was taken and VPC names were cross-referenced against their IDs.
+
+**How it was fixed:** Initially it looked like the attachment needed to be deleted and recreated. But after checking the VPC console, it turned out the issue was a **wrong ID in the tracker** — the Hub-VPC ID had been recorded incorrectly as the Default VPC ID. The attachment was actually correct. Lesson: always verify IDs from the VPC console list with Name tags visible.
+
+---
+
+### Mistake 2 — Hub-Bastion could not ping SpokeA (100% packet loss)
+
+**Symptom:** After all routing was configured, pinging SpokeA from Bastion resulted in 100% packet loss.
+
+**Root cause:** Bastion lives in `Hub-Public-1a` which uses the **main/default Hub route table**. That route table only had:
+- `0.0.0.0/0 → IGW`
+- `10.0.0.0/16 → local`
+
+It had **no TGW routes**. So traffic from Bastion destined for `10.1.1.14` hit the route table, found no match for `10.1.0.0/16`, and was dropped.
+
+The TGW routes `10.1.0.0/16` and `10.2.0.0/16` had been added to `Hub-Private-RT` but Bastion uses the default route table, not Hub-Private-RT.
+
+**Fix:** Added `10.1.0.0/16 → TGW` and `10.2.0.0/16 → TGW` to the **default/main Hub-VPC route table** as well.
+
+**Lesson:** Every subnet uses its associated route table. If Bastion is in a public subnet using the main route table, all TGW routes need to exist in that table too — not just in Hub-Private-RT.
+
+---
+
+### Mistake 3 — Hub-Private-1a was using the wrong route table
+
+**Symptom:** Even after fixing Bastion → Spoke routing, curl from SpokeA to the internet was failing.
+
+**Root cause:** Checking the Subnet details for `Hub-Private-1a` showed it was associated with `rtb-0da637c3a2980af8a` — the **main/default Hub route table**, not `Hub-Private-RT`. This meant traffic returning from TGW into Hub-Private-1a was being routed to IGW directly (`0.0.0.0/0 → IGW`) instead of NAT Gateway.
+
+A private subnet should **never** route directly to IGW. Traffic from Spokes arriving via TGW into Hub-Private-1a needs to hit NAT GW for internet-bound traffic.
+
+**Fix:** Went to Hub-Private-RT → Subnet Associations → explicitly associated `Hub-Private-1a` with Hub-Private-RT.
+
+**Lesson:** When you create a custom route table, subnets don't automatically use it. You must **explicitly associate** the subnet with the route table. Until that association is made, the subnet falls back to the main/default route table.
+
+---
+
+### Mistake 4 — curl still failing after fixing route table association
+
+**Symptom:** After fixing Hub-Private-1a association, curl from SpokeA was still failing with connection timeout.
+
+**Root cause:** The SpokeA route table had `0.0.0.0/0 → TGW` which sends all internet traffic to the TGW. But `TGW-RT-Spokes` only had one propagated route:
+- `10.0.0.0/16 → TGW-Attach-Hub`
+
+When internet traffic `0.0.0.0/0` arrived at TGW from SpokeA, TGW looked up the destination in `TGW-RT-Spokes` and found **no matching route for internet traffic**. The packet was dropped at the TGW.
+
+**Fix:** Added a **static route** to TGW-RT-Spokes: `0.0.0.0/0 → TGW-Attach-Hub`. This tells the TGW to forward all internet-bound traffic from spokes toward Hub, where NAT Gateway handles it.
+
+**Lesson:** Propagated routes only learn VPC CIDRs. Internet traffic (`0.0.0.0/0`) is never propagated automatically — it must be added as a **static route** in the TGW route table.
+
+---
+
+### Mistake 5 — Hub-Bastion-SG had no ICMP rule
+
+**Symptom:** SpokeA could not ping Hub-Bastion at `10.0.1.4`.
+
+**Root cause:** The Hub-Bastion Security Group only allowed SSH (port 22) from My IP. There was no inbound ICMP rule, so ping packets from SpokeA were rejected by the security group on Bastion.
+
+**Fix:** Added inbound rule: All ICMP → Source `10.0.0.0/16` to Hub-Bastion-SG.
+
+**Lesson:** Routing getting the traffic to the destination is only half the battle. The destination's security group must also **allow the traffic type** (ICMP for ping, TCP 80 for HTTP, etc.).
+
+---
+
+## Key Learnings
+
+### 1. Two Hub-Private-RT entries appeared
+During the build, two route tables named Hub-Private-RT were accidentally created. One was the correct one with NAT GW routes, the other was empty. Always check subnet associations to identify which route table is actually being used by a subnet.
+
+### 2. Public and private subnets in the same VPC need separate route tables
+When a VPC has both public and private subnets, each subnet type needs its own route table:
+- Public subnet → main route table → `0.0.0.0/0 → IGW`
+- Private subnet → custom route table → `0.0.0.0/0 → NAT GW`
+
+This was not needed in earlier projects where all subnets were the same type.
+
+### 3. TGW attachment goes in private subnet
+The TGW creates an ENI inside the subnet you choose. It should always be in a private subnet because it is internal routing infrastructure — not internet-facing.
+
+### 4. Propagations only learn VPC CIDRs — internet routes must be static
+Propagations automatically populate TGW route tables with the CIDR of each attached VPC. They never propagate `0.0.0.0/0`. Any internet default route in a TGW route table must be manually added as a static route.
+
+### 5. Route isolation is enforced by absence of routes
+The isolation between SpokeA and SpokeB is not enforced by a deny rule, firewall, or NACL. It works because there is simply **no route** for `10.1.0.0/16` or `10.2.0.0/16` in TGW-RT-Spokes. Traffic has no destination and is dropped. No route = blocked.
+
+### 6. Bastion uses the main route table, not Hub-Private-RT
+Bastion is in Hub-Public-1a which inherits the main Hub route table. Any routes needed by Bastion (like TGW routes to reach spokes) must exist in the main route table, not just in Hub-Private-RT.
+
+---
+
+## Cleanup — Delete in This Order
+
+Always delete in this order to avoid dependency errors.
+
+```
+1.  Terminate all 3 EC2 instances — wait for Terminated state
+2.  Delete NAT Gateway — wait for Deleted state (takes 1-2 mins)
+3.  Release Elastic IP
+4.  Delete TGW Attachments (all 3) — wait for Deleted state
+5.  Delete TGW Route Tables (TGW-RT-Hub, TGW-RT-Spokes)
+6.  Delete Transit Gateway
+7.  Detach Internet Gateway from Hub-VPC
+8.  Delete Internet Gateway
+9.  Delete all custom Route Tables (Hub-Private-RT, SpokeA-RT, SpokeB-RT)
+10. Delete all Subnets
+11. Delete Security Groups (except default)
+12. Delete VPC Flow Logs and CloudWatch Log Group (if created)
+13. Delete Hub-VPC
+14. Delete SpokeA-VPC
+15. Delete SpokeB-VPC
+```
+
+> Always delete NAT Gateway BEFORE releasing the Elastic IP — doing it in the wrong order can result in the EIP getting stuck.
+
+---
+
+## Screenshots
+
+All screenshots are in the `/screenshots` folder:
+
+| File | Description |
+|---|---|
+| p3-01-hub-vpc-created.png | Hub-VPC created and available |
+| p3-02-hub-vpc-subnets.png | Both Hub subnets listed |
+| p3-03-hub-igw-attached.png | IGW attached to Hub-VPC |
+| p3-04-hub-nat-gateway.png | NAT Gateway available |
+| p3-05-spokeA-vpc-subnet.png | SpokeA-VPC and private subnet |
+| p3-06-spokeB-vpc-subnet.png | SpokeB-VPC and private subnet |
+| p3-07-tgw-created.png | TGW available, defaults disabled |
+| p3-08-tgw-attachments.png | All 3 attachments available |
+| p3-09-tgw-route-tables.png | Both TGW route tables created |
+| p3-10-tgw-associations.png | Associations configured |
+| p3-11-tgw-propagations.png | TGW-RT-Spokes showing Hub route only |
+| p3-12-vpc-route-tables.png | VPC route tables with TGW routes |
+| p3-13-ec2-instances.png | All 3 instances running |
+| p3-14-bastion-to-spokeA-ping.png | Bastion → SpokeA ping success |
+| p3-15-bastion-to-spokeB-ping.png | Bastion → SpokeB ping success |
+| p3-16-isolation-spokeA-to-spokeB.png | SpokeA → SpokeB timeout |
+| p3-17-spokeA-to-hub-ping.png | SpokeA → Hub ping success |
+| p3-18-spokeA-internet-via-nat.png | curl showing NAT Gateway IP |
+| p3-19-spokeB-to-hub-ping.png | SpokeB → Hub ping success |
+| p3-20-spokeB-internet-via-nat.png | SpokeB curl showing NAT Gateway IP |
+| p3-21-spokeB-to-spokeA-blocked.png | SpokeB → SpokeA timeout |
+
+---
+
+*Part of the AWS Networking Projects series by Syed Basit Aftab*
+*GitHub: github.com/saftab4-arch*
